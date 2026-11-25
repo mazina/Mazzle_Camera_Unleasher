@@ -72,9 +72,7 @@ static void ReportStartup(char const* message){
 static void ReportFailure(std::string const& reason){ReportStartup(("FAILED: "+reason).c_str());}
 template<class T>T& Field(void* p,size_t offset){return *reinterpret_cast<T*>(static_cast<Byte*>(p)+offset);}
 template<class F>F Se(uintptr_t rva){return reinterpret_cast<F>(seBase+rva);}
-struct SeString{union{char const* ptr;char inlineData[16];};uint32_t size,capacity;};
 struct OptionalInt{int value;bool hasValue;Byte padding[3];};
-static SeString Borrow(char const* text){SeString s{};s.size=static_cast<uint32_t>(strlen(text));if(s.size<=15){memcpy(s.inlineData,text,s.size+1);s.capacity=15;}else{s.ptr=text;s.capacity=s.size;}return s;}
 #include "lua_value.h"
 #include "native_encoding.h"
 #include "runtime_resolver.h"
@@ -102,7 +100,13 @@ static void InitializeLifetimePin(void* pin,void* L,void* stack){
  Se<void(*)(void*,uint64_t const*)>(RVA_LifetimePush)(static_cast<Byte*>(stack)+SeAbi::LifetimeStackVector,&handle);
  *current=handle;
 }
-static OptionalInt Load(void* state,char const* text,char const* label){auto code=Borrow(text),name=Borrow(label);OptionalInt ret{};Se<OptionalInt*(*)(void*,OptionalInt*,SeString const*,SeString const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);return ret;}
+struct ScriptBuffer {char const* data;size_t size;};
+static OptionalInt Load(void* state,char const* text,char const* label){
+ OptionalInt ret{};
+ ScriptBuffer code{text,strlen(text)},name{label,strlen(label)};
+ Se<OptionalInt*(*)(void*,OptionalInt*,ScriptBuffer const*,ScriptBuffer const*,int)>(RVA_LoadScript)(state,&ret,&code,&name,0);
+ return ret;
+}
 static int KeyboardSet(void* L){if(At(L,1)->tag!=1)return Se<int(*)(void*,int,char const*)>(RVA_ArgError)(L,1,"boolean expected");if(keyboardAvailable)KeyboardMovementOverride.store(Boolean(L,1),std::memory_order_relaxed);PushBool(L,keyboardAvailable);return 1;}
 static int KeyboardGet(void* L){PushBool(L,KeyboardMovementOverride.load(std::memory_order_relaxed)!=0);return 1;}
 #if MAZZLE_BRIDGE_DIAGNOSTICS

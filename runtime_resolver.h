@@ -87,6 +87,33 @@ static bool Discover(Image const& image,Resolution& result,std::string& why){
    if(end<=next->EndAddress)return true;at=next->EndAddress;++next;
   }return true;
  };
+ // Identify LoadScript by both error paths, retaining the PE owner of each reference.
+ constexpr char parse[]="bg3se::lua::State::LoadScript(): Failed to parse script: ";
+ constexpr char execute[]="bg3se::lua::State::LoadScript(): Failed to execute script: ";
+ std::vector<unsigned char> diagnostics(rawFunctions.size());
+ for(size_t i=0;i<rawFunctions.size();++i){
+  auto const& f=rawFunctions[i];
+  unsigned char seen=0;
+  for(uint32_t at=f.BeginAddress;f.EndAddress-at>=7;++at){
+   auto b=image.memory.data()+at;
+   if((b[0]&0xf8)!=0x48 || b[1]!=0x8d || (b[2]&0xc7)!=5)continue;
+   uint32_t target{};
+   if(!image.SignedTarget(at+7,at+3,target))continue;
+   if(image.InSection(target,sizeof(parse),IMAGE_SCN_MEM_READ,IMAGE_SCN_MEM_EXECUTE) && image.Text(target,parse))seen|=1;
+   if(image.InSection(target,sizeof(execute),IMAGE_SCN_MEM_READ,IMAGE_SCN_MEM_EXECUTE) && image.Text(target,execute))seen|=2;
+  }
+  if(seen){
+   auto root=std::lower_bound(rawFunctions.begin(),rawFunctions.end(),owners[i],
+    [](RUNTIME_FUNCTION const& fn,uint32_t r){return fn.BeginAddress<r;});
+   diagnostics[static_cast<size_t>(root-rawFunctions.begin())]|=seen;
+  }
+ }
+ unsigned diagnosticOwners=0;
+ uint32_t loadStart=0;
+ for(size_t i=0;i<diagnostics.size();++i)if(diagnostics[i]==3){++diagnosticOwners;loadStart=rawFunctions[i].BeginAddress;}
+ if(diagnosticOwners!=1){why="LoadScript: missing or ambiguous paired diagnostic owner";return false;}
+ static constexpr Form loadForm{Id::LoadScript,0,nullptr,0,nullptr,0,nullptr,0,true};
+ candidates[Slot(Id::LoadScript)].push_back({loadStart,&loadForm});
  functions.swap(joined);
  std::vector<uint32_t> starts;for(auto const& f:functions)starts.push_back(f.BeginAddress);
  for(auto const& section:image.sections)if(section.flags&IMAGE_SCN_MEM_EXECUTE){
@@ -99,7 +126,7 @@ static bool Discover(Image const& image,Resolution& result,std::string& why){
  }
  std::sort(starts.begin(),starts.end());starts.erase(std::unique(starts.begin(),starts.end()),starts.end());
  for(uint32_t at:starts){auto boundary=std::lower_bound(functions.begin(),functions.end(),at,[](RUNTIME_FUNCTION const& f,uint32_t r){return f.BeginAddress<r;});
-  for(auto const& form:Forms){if(!Pattern(image,at,form))continue;bool bounded=boundary!=functions.end()&&boundary->BeginAddress==at;
+  for(auto const& form:Forms){if(form.id==Id::LoadScript || !Pattern(image,at,form))continue;bool bounded=boundary!=functions.end()&&boundary->BeginAddress==at;
    if(form.unwind&&!bounded)continue;
    if(bounded){bool valid=owned(at,at,form.patternBytes);auto const& witnesses=FormWitnesses[&form-Forms];
     for(size_t i=0;valid&&i<witnesses.count;++i){auto w=witnesses.items[i];valid=owned(at,at+w.offset,w.count);}
@@ -180,15 +207,29 @@ static bool Layouts(Image const& image,Resolution& result,std::string& why){
  if(!nativePin && !result.rva[Slot(Id::LifetimeAllocate)]){why="missing lifetime constructor/allocation path";return false;}
  result.fixedStringEvents=(result.forms[Slot(Id::DispatchEvent)]->pattern==Devel34DispatchEventPattern || result.forms[Slot(Id::DispatchEvent)]->pattern==NativeAPIDispatchEventPattern);
  result.extensionLua=0;
- result.stateLifetimeStack=result.forms[Slot(Id::LoadScript)]->pattern==NativeAPILoadScriptPattern?0x8298:(nativePin?0x8290:0x8288);
- auto fieldWitness=[&](Id id,std::span<Byte const> prefix,uint32_t offset){
-  auto f=result.symbols[Slot(id)];unsigned count=0;
-  for(uint32_t n=0;n+prefix.size()+4<=f.bytes;++n){uint32_t value{};
-   if(Match(image,f.rva+n,prefix)&&image.Read(f.rva+n+static_cast<uint32_t>(prefix.size()),value)&&value==offset)++count;
-  }return count!=0;
+ const auto load=result.symbols[Slot(Id::LoadScript)];
+ auto contains=[&](std::initializer_list<Byte> bytes){
+  auto first=image.memory.begin()+load.rva, last=first+load.bytes;
+  return std::search(first,last,bytes.begin(),bytes.end())!=last;
  };
- constexpr Byte stackField[]={0x4d,0x8d,0xaf};
- if(!fieldWitness(Id::LoadScript,stackField,result.stateLifetimeStack)){why="unsupported client Lua/lifetime stack fields";return false;}
+ // Win64 this, hidden optional<int> result, source and label registers.
+ if(!contains({0x4d,0x8b,0xd0,0x4c,0x8b,0xf2,0x48,0x89,0x54,0x24,0x50,0x4c,0x8b,0xf9}) ||
+    !contains({0x48,0x8b,0x7c,0x24,0x50,0x89,0x17,0xc6,0x47,0x04,0x01}) ||
+    !contains({0x41,0xc6,0x46,0x04,0x00})){why="LoadScript: unsupported argument/result ABI";return false;}
+ // Devel passes the two script buffers by address, reading data and size.
+ if(!contains({0x4d,0x8b,0x09,0x4d,0x8b,0x40,0x08,0x49,0x8b,0x12,0xe8})){
+  why="LoadScript: unsupported string arguments";return false;
+ }
+ // Confirm the stack and both adjacent vector members through the saved State*.
+ constexpr uint32_t stackOffset=0x8298;
+ auto member=[&](Byte a,Byte b,Byte c,uint32_t disp){
+  return contains({a,b,c,static_cast<Byte>(disp),static_cast<Byte>(disp>>8),0,0});
+ };
+ if(!member(0x4d,0x8d,0xaf,stackOffset) || !member(0x49,0x8d,0x8f,stackOffset+8) ||
+    !member(0x49,0x8b,0x87,stackOffset+16)){
+  why="LoadScript: unsupported lifetime stack layout";return false;
+ }
+ result.stateLifetimeStack=stackOffset;
 
  uint32_t assign{},construct{},eventBase{};if(!ClassDescriptor(image,"lua::EventBase",assign,construct,why,&eventBase))return false;
  // The bridge embeds EventBase. Its inherited Stopped property is accessed by
