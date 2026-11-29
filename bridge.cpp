@@ -63,9 +63,12 @@ static bool OpenLog(){
 }
 // Use the existing Windows console, including when SE ABI resolution has failed.
 // Never allocate another console or route startup output through unresolved SE functions.
+static constexpr char CameraUnleasherVersion[] = "1.1.0";
+
 static void ReportStartup(char const* message){
- Log(message);
- std::string line="[Camera Unleasher] ";line+=message;line+="\r\n";
+ const std::string versionedMessage = std::string("v") + CameraUnleasherVersion + " " + message;
+ Log(versionedMessage.c_str());
+ std::string line="[Camera Unleasher] ";line+=versionedMessage;line+="\r\n";
  auto output=GetStdHandle(STD_OUTPUT_HANDLE);DWORD written{};
  if(output && output!=INVALID_HANDLE_VALUE)WriteConsoleA(output,line.c_str(),static_cast<DWORD>(line.size()),&written,nullptr);
 }
