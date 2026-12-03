@@ -63,7 +63,7 @@ static bool OpenLog(){
 }
 // Use the existing Windows console, including when SE ABI resolution has failed.
 // Never allocate another console or route startup output through unresolved SE functions.
-static constexpr char CameraUnleasherVersion[] = "1.1.1";
+static constexpr char CameraUnleasherVersion[] = "1.1.2";
 
 static void ReportStartup(char const* message){
  const std::string versionedMessage = std::string("v") + CameraUnleasherVersion + " " + message;
@@ -211,7 +211,7 @@ static LONG EnlistThreads(std::vector<HANDLE>& opened){
  if(!Thread32First(snap,&entry)){result=static_cast<LONG>(GetLastError());CloseHandle(snap);return result;}
  for(;;){
   if(entry.th32OwnerProcessID==GetCurrentProcessId() && entry.th32ThreadID!=GetCurrentThreadId()){
-   HANDLE h=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_SET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,entry.th32ThreadID);
+   HANDLE h=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_SET_CONTEXT,FALSE,entry.th32ThreadID);
    if(!h){result=static_cast<LONG>(GetLastError());break;}
    if(SuspendThread(h)==static_cast<DWORD>(-1)){result=static_cast<LONG>(GetLastError());CloseHandle(h);break;}
    opened.push_back(h);result=DetourUpdateThread(h);if(result!=NO_ERROR)break;
