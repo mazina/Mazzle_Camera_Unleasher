@@ -3,6 +3,7 @@
 #include <span>
 #include <limits>
 #include "resolver_forms.h"
+#include "se_abi.h"
 namespace RuntimeResolver {
 struct Section {uint32_t rva,bytes,flags;};
 struct Symbol {uint32_t rva,bytes;};
@@ -10,6 +11,7 @@ struct Resolution {
  std::array<uint32_t,static_cast<size_t>(Id::Count)> rva{};
  std::array<Symbol,static_cast<size_t>(Id::Count)> symbols{};
  std::array<Form const*,static_cast<size_t>(Id::Count)> forms{};
+ uint32_t typeInfoId=0,inputEventId=0,inputAssign=0;
  bool fixedStringEvents=false;
  uint32_t extensionLua=0,stateLifetimeStack=0;
  uint32_t contextOffset=0;uint32_t cameraBytes=0,inputBytes=0,compiledCount=0;bool complete=false;
@@ -50,9 +52,20 @@ static bool Pattern(Image const& image,uint32_t at,Form const& form){
  for(size_t j=0;j<witnesses.count;++j){auto w=witnesses.items[j];if(!image.Range(at+w.offset,w.count)||memcmp(image.memory.data()+at+w.offset,w.bytes,w.count))return false;}
  return true;
 }
+static bool ClassDescriptor(Image const& image,char const* name,uint32_t& assign,uint32_t& construct,std::string& why,uint32_t* descriptor=nullptr,uint32_t* classId=nullptr){
+ unsigned count=0;for(auto const& s:image.sections)if((s.flags&IMAGE_SCN_MEM_READ)&&!(s.flags&IMAGE_SCN_MEM_EXECUTE))for(uint32_t n=0;n+88<=s.bytes;n+=8){uint32_t at=s.rva+n;uint32_t kind{},id{};uint64_t text{},a{},c{};image.Read(at,kind);image.Read(at+8,text);image.Read(at+32,id);if(kind||id>=UINT16_MAX)continue;uint32_t str{};
+  if(!image.Pointer(text,str)||!image.Text(str,name))continue;image.Read(at+64,a);image.Read(at+48,c);if(!image.Pointer(a,assign)||!image.Pointer(c,construct)||!image.InSection(assign,1,IMAGE_SCN_MEM_EXECUTE)||!image.InSection(construct,1,IMAGE_SCN_MEM_EXECUTE)){why="class accessor bounds";return false;}if(descriptor)*descriptor=at;if(classId)*classId=id;++count;
+ }if(count!=1){why="missing/ambiguous native class descriptor: "+std::string(name);return false;}return true;
+}
 struct Candidate {uint32_t rva;Form const* form;};
 static bool Discover(Image const& image,Resolution& result,std::string& why){
  std::array<std::vector<Candidate>,static_cast<size_t>(Id::TLSIndex)> candidates;
+ // The compiler embeds registry indices in these functions. Resolve the named
+ // classes first, before template matches participate in caller propagation.
+ uint32_t assign{},construct{};
+ if(!ClassDescriptor(image,"TypeInformation",assign,construct,why,nullptr,&result.typeInfoId) ||
+    !ClassDescriptor(image,"input::InputEvent",result.inputAssign,construct,why,nullptr,&result.inputEventId))return false;
+ if(result.typeInfoId==result.inputEventId){why="duplicate native class ID";return false;}
  // PE unwind entries supply function boundaries. Aligned leaf entries are also
  // considered because x64 leaf routines legitimately have no unwind record.
  auto dos=reinterpret_cast<IMAGE_DOS_HEADER const*>(image.memory.data());auto nt=reinterpret_cast<IMAGE_NT_HEADERS64 const*>(image.memory.data()+dos->e_lfanew);
@@ -132,12 +145,33 @@ static bool Discover(Image const& image,Resolution& result,std::string& why){
     for(size_t i=0;valid&&i<witnesses.count;++i){auto w=witnesses.items[i];valid=owned(at,at+w.offset,w.count);}
     for(size_t i=0;valid&&i<form.relationCount;++i)valid=owned(at,at+form.relations[i].offset,4);
     if(!valid)continue;
+    // Masked operands must still belong to this function and match the
+    // descriptor exactly. Both v34 initializer forms reference TypeInformation.
+    auto operand=[&](uint32_t offset,auto expected){
+     decltype(expected) value{};
+     return owned(at,at+offset,sizeof(value)) && image.Read(at+offset,value) && value==expected;
+    };
+    if(form.pattern==Devel34TypeInitializePattern || form.pattern==NativeAPITypeInitializePattern){
+     if(!operand(5226,static_cast<uint32_t>(result.typeInfoId*SeAbi::StaticTypeStride)))continue;
+    }
+    if(form.id==Id::InputAccessor){
+     // The bounds-checked form adds 12 bytes before the validation bit test.
+     bool checked=form.pattern==Pattern59;
+     uint32_t shift=checked?12u:0u, id=result.inputEventId;
+     uint32_t wordOffset=(id/64u)*sizeof(uint64_t);
+     if((checked && !operand(66,id)) || wordOffset>INT8_MAX ||
+        !operand(69+shift,static_cast<uint8_t>(wordOffset)) ||
+        !operand(74+shift,static_cast<uint8_t>(id%64u)) ||
+        !operand(113+shift,static_cast<uint16_t>(id)) ||
+        !operand(155+shift,static_cast<uint32_t>(id*sizeof(void*))))continue;
+    }
    }
    if(!bounded){auto next=std::lower_bound(rawFunctions.begin(),rawFunctions.end(),at,[](RUNTIME_FUNCTION const& f,uint32_t r){return f.BeginAddress<r;});
     if(next!=rawFunctions.end()&&form.bytes>next->BeginAddress-at)continue;
    }
    candidates[Slot(form.id)].push_back({at,&form});}
  }
+ if(candidates[Slot(Id::TypeInitialize)].empty()){why="missing type initializer matching TypeInformation descriptor";return false;}
  auto relationTarget=[&](Candidate const& c,Relation const& rel,uint32_t& target){return image.SignedTarget(c.rva+rel.end,c.rva+rel.offset,target);};
  // Constraint propagation resolves repeated getter templates through their
  // native callers, and checks both outgoing and incoming dependency edges.
@@ -196,11 +230,6 @@ static bool Finalize(Image const& image,Resolution& result,std::string& why){
 if(!result.symbols[Slot(Id::FinalizeClass)].bytes)result.symbols[Slot(Id::FinalizeClass)]={helper,static_cast<uint32_t>(sizeof(body))};
 result.rva[Slot(Id::StaticStructs)]=staticGlobal;result.rva[Slot(Id::FinalizeClass)]=helper;result.compiledCount=compiledCount;return true;
 }
-static bool ClassDescriptor(Image const& image,char const* name,uint32_t& assign,uint32_t& construct,std::string& why,uint32_t* descriptor=nullptr){
- unsigned count=0;for(auto const& s:image.sections)if((s.flags&IMAGE_SCN_MEM_READ)&&!(s.flags&IMAGE_SCN_MEM_EXECUTE))for(uint32_t n=0;n+88<=s.bytes;n+=8){uint32_t at=s.rva+n;uint32_t kind{},id{};uint64_t text{},a{},c{};image.Read(at,kind);image.Read(at+8,text);image.Read(at+32,id);if(kind||id>=UINT16_MAX)continue;uint32_t str{};
-  if(!image.Pointer(text,str)||!image.Text(str,name))continue;image.Read(at+64,a);image.Read(at+48,c);if(!image.Pointer(a,assign)||!image.Pointer(c,construct)||!image.InSection(assign,1,IMAGE_SCN_MEM_EXECUTE)||!image.InSection(construct,1,IMAGE_SCN_MEM_EXECUTE)){why="class accessor bounds";return false;}if(descriptor)*descriptor=at;++count;
- }if(count!=1){why="missing/ambiguous native class descriptor";return false;}return true;
-}
 static bool Layouts(Image const& image,Resolution& result,std::string& why){
  // The supported native forms witness both field operands in their complete bodies.
  bool nativePin=result.rva[Slot(Id::LifetimeCtor)]!=0;
@@ -240,7 +269,8 @@ static bool Layouts(Image const& image,Resolution& result,std::string& why){
   if(!image.Read(entry+48,offset)||offset!=6||!image.Read(entry+16,getter)||!image.Pointer(getter,getterRva)||!image.InSection(getterRva,1,IMAGE_SCN_MEM_EXECUTE)){why="unsupported EventBase Stopped layout";return false;}++stoppedCount;
  }
  if(stoppedCount!=1){why="missing/ambiguous EventBase Stopped descriptor";return false;}
- if(!ClassDescriptor(image,"input::InputEvent",assign,construct,why))return false;
+ if(result.inputEventId>=result.compiledCount || result.typeInfoId>=result.compiledCount){why="native class ID outside static registry";return false;}
+ assign=result.inputAssign;
  constexpr Byte copy36[]={0x0f,0x10,0x02,0x0f,0x11,0x01,0x0f,0x10,0x4a,0x10,0x0f,0x11,0x49,0x10,0x8b,0x42,0x20,0x89,0x41,0x20,0xc3};
  if(!image.InSection(assign,sizeof(copy36),IMAGE_SCN_MEM_EXECUTE)||!Match(image,assign,copy36)){why="unsupported InputEvent extent";return false;}result.inputBytes=36;
  if(!ClassDescriptor(image,"ecl::GameCameraBehavior",assign,construct,why)||construct!=result.rva[Slot(Id::CameraConstruct)]){why="camera constructor descriptor mismatch";return false;}
